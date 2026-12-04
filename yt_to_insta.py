@@ -274,6 +274,27 @@ def create_resumable_container(base, ig_id, tok, cap, p):
     return r["id"]
 
 
+def resolve_ig_account():
+    if IG_ACCESS_TOKEN.startswith("IG"):
+        return "https://graph.instagram.com/v21.0", IG_USER_ID, IG_ACCESS_TOKEN
+
+    u = "https://graph.facebook.com/v21.0"
+    try:
+        r = requests.get(
+            f"{u}/me/accounts",
+            params={"fields": "id,name,access_token,instagram_business_account{id,username}", "access_token": IG_ACCESS_TOKEN},
+            timeout=20,
+        ).json()
+        for p in r.get("data", []):
+            a = p.get("instagram_business_account")
+            if a and a.get("id"):
+                print(f"   ✅ Connected to Instagram @{a.get('username')} (ID: {a['id']})")
+                return u, a["id"], p.get("access_token", IG_ACCESS_TOKEN)
+    except Exception:
+        pass
+    return u, IG_USER_ID, IG_ACCESS_TOKEN
+
+
 def post_to_instagram_reels(v):
     print("📸 Uploading to Instagram Reels with same Title & Description...")
     if not IG_USER_ID or not IG_ACCESS_TOKEN:
