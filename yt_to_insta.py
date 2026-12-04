@@ -220,135 +220,127 @@ def fetch_latest_youtube_video():
 # ==========================================
 # 4. STAGE VIDEO & UPLOAD TO INSTAGRAM REELS
 # ==========================================
-def get_temp_public_video_url(video_path):
-    """Uploads H.264 MP4 to direct-stream hosts that support Meta Range requests"""
-    headers = {"User-Agent": "Mozilla/5.0"}
+def get_temp_public_video_url(p):
+    h = {"User-Agent": "Mozilla/5.0"}
+    hosts = [
+        ("litterbox", "https://litterbox.catbox.moe/resources/internals/api.php", {"reqtype": "fileupload", "time": "1h"}, "fileToUpload"),
+        ("catbox", "https://catbox.moe/user/api.php", {"reqtype": "fileupload"}, "fileToUpload"),
+    ]
+    for n, u, d, k in hosts:
+        try:
+            with open(p, "rb") as f:
+                r = requests.post(u, data=d, files={k: ("reel.mp4", f, "video/mp4")}, headers=h, timeout=60)
+            if r.status_code == 200 and r.text.strip().startswith("http"):
+                return r.text.strip()
+            print(f"   ⚠️ {n} rejected ({r.status_code}): {r.text[:120]}")
+        except Exception as e:
+            print(f"   ⚠️ {n} error: {e}")
 
-    # Host 1: Litterbox (Direct static .mp4 CDN, supports Meta HTTP Range requests)
-    try:
-        with open(video_path, "rb") as f:
-            r = requests.post(
-                "https://litterbox.catbox.moe/resources/internals/api.php",
-                data={"reqtype": "fileupload", "time": "1h"},
-                files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
-                headers=headers,
-                timeout=60
-            )
-        if r.status_code == 200 and r.text.strip().startswith("http"):
-            return r.text.strip()
-    except Exception as e:
-        print(f"   ⚠️ litterbox fallback ({e})...")
-
-    # Host 2: Catbox permanent CDN
-    try:
-        with open(video_path, "rb") as f:
-            r = requests.post(
-                "https://catbox.moe/user/api.php",
-                data={"reqtype": "fileupload"},
-                files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
-                headers=headers,
-                timeout=60
-            )
-        if r.status_code == 200 and r.text.strip().startswith("http"):
-            return r.text.strip()
-    except Exception as e:
-        print(f"   ⚠️ catbox fallback ({e})...")
-
-    # Host 3: uguu.se
-    try:
-        with open(video_path, "rb") as f:
-            r = requests.post("https://uguu.se/upload", files={"files[]": ("reel.mp4", f, "video/mp4")}, timeout=60).json()
-        return r["files"][0]["url"]
-    except Exception as e:
-        print(f"   ⚠️ uguu fallback ({e})...")
-
-    # Host 4: tmpfiles.org
-    with open(video_path, "rb") as f:
+    with open(p, "rb") as f:
         r = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("reel.mp4", f, "video/mp4")}, timeout=60).json()
     return r["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/")
 
-def resolve_ig_account():
-    if IG_ACCESS_TOKEN.startswith("IG"):
-        return "https://graph.instagram.com/v21.0", IG_USER_ID, IG_ACCESS_TOKEN
 
-    base_url = "https://graph.facebook.com/v21.0"
-    try:
-        r = requests.get(
-            f"{base_url}/me/accounts",
-            params={"fields": "id,name,access_token,instagram_business_account{id,username}", "access_token": IG_ACCESS_TOKEN},
-            timeout=20
-        ).json()
-        for page in r.get("data", []):
-            ig_acc = page.get("instagram_business_account")
-            if ig_acc and ig_acc.get("id"):
-                print(f"   ✅ Connected to Instagram @{ig_acc.get('username')} (ID: {ig_acc['id']})")
-                return base_url, ig_acc["id"], page.get("access_token", IG_ACCESS_TOKEN)
-    except Exception:
-        pass
-    return base_url, IG_USER_ID, IG_ACCESS_TOKEN
+def create_resumable_container(base, ig_id, tok, cap, p):
+    r = requests.post(
+        f"{base}/{ig_id}/media",
+        data={
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": cap,
+            "share_to_feed": "true",
+            "access_token": tok,
+        },
+        timeout=30,
+    ).json()
+    if "id" not in r or "uri" not in r:
+        raise RuntimeError(f"Resumable init failed: {r}")
 
-def post_to_instagram_reels(video_data):
+    sz = os.path.getsize(p)
+    with open(p, "rb") as f:
+        u = requests.post(
+            r["uri"],
+            headers={
+                "Authorization": f"OAuth {tok}",
+                "offset": "0",
+                "file_size": str(sz),
+                "Content-Type": "application/octet-stream",
+            },
+            data=f,
+            timeout=180,
+        )
+    if u.status_code != 200:
+        raise RuntimeError(f"Resumable upload failed ({u.status_code}): {u.text[:200]}")
+    return r["id"]
+
+
+def post_to_instagram_reels(v):
     print("📸 Uploading to Instagram Reels with same Title & Description...")
     if not IG_USER_ID or not IG_ACCESS_TOKEN:
         raise ValueError("❌ IG_USER_ID or IG_ACCESS_TOKEN is missing!")
 
-    base_url, target_ig_id, active_token = resolve_ig_account()
-
-    print("   🌐 Generating public CDN link for Meta Graph API...")
-    public_video_url = get_temp_public_video_url(video_data["video_path"])
-    print(f"   ✅ Public MP4 URL ready: {public_video_url}")
-
-    full_caption = f"{video_data['title']}\n\n{video_data['description']}"[:2180]
+    base, ig_id, tok = resolve_ig_account()
+    cap = f"{v['title']}\n\n{v['description']}"[:2180]
+    p = v["video_path"]
 
     for retry in range(1, 3):
-        create_url = f"{base_url}/{target_ig_id}/media"
-        payload = {
-            "media_type": "REELS",
-            "video_url": public_video_url,
-            "caption": full_caption,
-            "share_to_feed": "true",
-            "access_token": active_token
-        }
-        res = requests.post(create_url, data=payload, timeout=30).json()
-        if "id" not in res:
-            raise RuntimeError(f"❌ Instagram Container Error: {res}")
+        cid = None
+        if "graph.facebook.com" in base and retry == 1:
+            try:
+                print("   🚀 Uploading directly to Meta via Resumable Upload...")
+                cid = create_resumable_container(base, ig_id, tok, cap, p)
+            except Exception as e:
+                print(f"   ⚠️ Direct upload failed ({e}), falling back to public URL...")
 
-        creation_id = res["id"]
-        print(f"   ⏳ Container created (ID: {creation_id}, Attempt {retry}). Waiting for Instagram processing...")
+        if not cid:
+            print("   🌐 Generating public CDN link for Meta Graph API...")
+            url = get_temp_public_video_url(p)
+            print(f"   ✅ Public MP4 URL ready: {url}")
+            r = requests.post(
+                f"{base}/{ig_id}/media",
+                data={
+                    "media_type": "REELS",
+                    "video_url": url,
+                    "caption": cap,
+                    "share_to_feed": "true",
+                    "access_token": tok,
+                },
+                timeout=30,
+            ).json()
+            if "id" not in r:
+                raise RuntimeError(f"❌ Instagram Container Error: {r}")
+            cid = r["id"]
 
-        status_url = f"{base_url}/{creation_id}"
-        failed = False
-        for attempt in range(1, 15):
+        print(f"   ⏳ Container created (ID: {cid}, Attempt {retry}). Waiting for Instagram processing...")
+        ready = False
+        for i in range(1, 31):
             time.sleep(10)
-            stat_res = requests.get(
-                status_url,
-                params={"fields": "status_code,status", "access_token": active_token},
-                timeout=20
+            s = requests.get(
+                f"{base}/{cid}",
+                params={"fields": "status_code,status", "access_token": tok},
+                timeout=20,
             ).json()
-            code = stat_res.get("status_code", "")
-            print(f"   🔄 Processing status ({attempt}/14): {code}")
-            if code == "FINISHED":
+            c = s.get("status_code", "")
+            print(f"   🔄 Processing status ({i}/30): {c}")
+            if c == "FINISHED":
+                ready = True
                 break
-            elif code == "ERROR":
-                print(f"   ⚠️ Container processing error: {stat_res}")
-                failed = True
+            if c in ("ERROR", "EXPIRED"):
+                print(f"   ⚠️ Container processing error: {s}")
                 break
 
-        if not failed:
-            pub_url = f"{base_url}/{target_ig_id}/media_publish"
-            pub_res = requests.post(
-                pub_url,
-                data={"creation_id": creation_id, "access_token": active_token},
-                timeout=30
+        if ready:
+            pub = requests.post(
+                f"{base}/{ig_id}/media_publish",
+                data={"creation_id": cid, "access_token": tok},
+                timeout=30,
             ).json()
-
-            if "id" in pub_res:
-                print(f"🎉 SUCCESS! YouTube Video reposted to Instagram Reels! IG Media ID: {pub_res['id']}")
+            if "id" in pub:
+                print(f"🎉 SUCCESS! IG Media ID: {pub['id']}")
                 return True
-            else:
-                raise RuntimeError(f"❌ Instagram Publish Failed: {pub_res}")
+            raise RuntimeError(f"❌ Instagram Publish Failed: {pub}")
 
-        print("   🔄 Retrying container creation once more...")
+        print("   🔄 Container did not finish. Retrying...")
         time.sleep(5)
 
     raise RuntimeError("❌ Instagram failed to process the video after 2 attempts.")
